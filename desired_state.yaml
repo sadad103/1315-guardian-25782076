@@ -1,0 +1,19 @@
+npm_xyz: "076"
+syslog_server: "10.0.137.105"
+
+guardian:
+  poll_interval: 15
+  max_heal_attempts: 3
+
+router_policy:
+
+  loopback:
+    name: Loopback76
+    ip: 10.76.76.1
+    mask: 255.255.255.255
+    description: PROTECTED_BY_GUARDIAN_076
+
+switch_policy:
+  critical_vlan:
+    id: 576
+    name: GUARDIAN_076
