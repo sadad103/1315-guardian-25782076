@@ -2,6 +2,7 @@ import yaml
 import csv
 import time
 import re
+import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from netmiko import ConnectHandler
@@ -16,8 +17,11 @@ with open("inventory.yaml", "r") as f:
 XYZ = policy["npm_xyz"]
 SYSLOG_SERVER = policy["syslog_server"]
 POLL_INTERVAL = policy["guardian"]["poll_interval"]
+MAX_HEAL_ATTEMPTS = policy["guardian"]["max_heal_attempts"]
 
 CSV_FILE = f"monitoring_log_{XYZ}.csv"
+PLAYBOOK_FILE = "deploy_golden.yaml"
+INCIDENT_REPORT = f"incident_report_{XYZ}.md"
 
 # Collect devices from inventory
 devices = []
@@ -74,7 +78,6 @@ def check_loopback(conn):
     )
 
     interface = policy["router_policy"]["loopback"]
-
     expected_ip = interface["ip"]
     expected_mask = interface["mask"]
     expected_description = interface["description"]
@@ -92,7 +95,6 @@ def check_loopback(conn):
     loopback_name = interface["name"]
 
     line = next(
-
         (x for x in brief.splitlines() if x.split() and x.split()[0] == loopback_name),
         ""
     )
@@ -109,9 +111,7 @@ def check_loopback(conn):
         actual = "wrong IP address"
     elif not description_ok:
         actual = "wrong description"
-
     else:
-
         actual = "up, IP and description correct"
 
     return {
@@ -172,7 +172,7 @@ def poll_device(device):
 
         conn.enable()
         prompt = conn.find_prompt()
-        prompt = prompt.replace("#","").replace(">","").strip()
+        prompt = prompt.replace("#", "").replace(">", "").strip()
         name = device["name"]
 
         results.append(
@@ -233,6 +233,7 @@ def poll_all():
                     "actual": str(error),
                     "status": "UNREACHABLE"
                 }]
+
             for result in results:
                 all_results.append({
                     "device": device["name"],
@@ -243,7 +244,11 @@ def poll_all():
 
     return all_results, elapsed
 
-def write_csv(results, cycle):
+
+def write_csv(results, cycle, actions=None):
+    if actions is None:
+        actions = {}
+
     file_exists = False
 
     try:
@@ -273,12 +278,57 @@ def write_csv(results, cycle):
                 "expected": result["expected"],
                 "actual": result["actual"],
                 "status": result["status"],
-                "action": "NONE"
+                "action": actions.get(result["device"], "NONE")
             })
+
+
+# Task 4: Run Ansible Auto-Heal
+def run_ansible(device_name):
+    print(f"\n[AUTO-HEAL] Running playbook for {device_name}")
+
+    command = [
+        "ansible-playbook",
+        "-i", "inventory.yaml",
+        PLAYBOOK_FILE,
+        "--limit", device_name
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=90
+        )
+
+        output = result.stdout + result.stderr
+        print(output)
+
+        return result.returncode == 0
+
+    except subprocess.TimeoutExpired:
+        print(f"[AUTO-HEAL] TIMEOUT for {device_name}")
+        return False
+
+    except Exception as error:
+        print(f"[AUTO-HEAL] ERROR: {error}")
+        return False
+
+# Record escalated incidents
+def write_incident_report(device_name, attempts, reason):
+    with open(INCIDENT_REPORT, "a") as f:
+        f.write(f"\n## Incident - {device_name}\n")
+        f.write(f"- Time: {datetime.now().isoformat()}\n")
+        f.write(f"- Attempts: {attempts}\n")
+        f.write(f"- Status: ESCALATED\n")
+        f.write(f"- Reason: {reason}\n")
 
 
 def main():
     cycle = 0
+
+    # Store active incidents
+    incidents = {}
 
     print(f"[GUARDIAN-{XYZ}] Monitoring devices every {POLL_INTERVAL}s")
 
@@ -289,6 +339,98 @@ def main():
 
         results, elapsed = poll_all()
 
+        actions = {}
+
+        # Group results by device
+        device_results = {}
+
+        for result in results:
+            device_results.setdefault(result["device"], []).append(result)
+
+        # Task 4: Detect incidents and perform Auto-Heal
+        for device_name, checks in device_results.items():
+
+            statuses = [check["status"] for check in checks]
+
+            # Never run Ansible for unreachable devices
+            if "UNREACHABLE" in statuses:
+                print(f"[SKIP] {device_name} is UNREACHABLE")
+                actions[device_name] = "SKIP_UNREACHABLE"
+                continue
+
+            drift_found = "DRIFT" in statuses
+
+            # Device has returned to compliant state
+            if not drift_found:
+                if device_name in incidents:
+                    duration = (
+                        datetime.now() - incidents[device_name]["start"]
+                    ).total_seconds()
+
+                    print(
+                        f"[RECOVERED] {device_name} "
+                        f"recovered in {duration:.2f}s"
+                    )
+
+                    actions[device_name] = "VERIFIED_RECOVERED"
+                    with open(INCIDENT_REPORT, "a") as f:
+                        f.write(f"\n## incident - {device_name}\n")
+                        f.write(f" - Time: {datetime.now().isoformat()}\n")
+                        f.write("- Status: VERIFIED_RECOVERED\n")
+                        f.write(f"- Time to recover: {duration:.2f} seconds\n")
+
+                    del incidents[device_name]
+
+                continue
+
+            # Open a new incident
+            if device_name not in incidents:
+                incidents[device_name] = {
+                    "attempts": 0,
+                    "start": datetime.now(),
+                    "escalated": False
+                }
+
+                print(f"[INCIDENT] DRIFT detected on {device_name}")
+
+            incident = incidents[device_name]
+
+            # Maximum 3 Auto-Heal attempts
+            if incident["attempts"] < MAX_HEAL_ATTEMPTS:
+                incident["attempts"] += 1
+                attempt = incident["attempts"]
+
+                print(
+                    f"[AUTO-HEAL] {device_name} "
+                    f"attempt {attempt}/{MAX_HEAL_ATTEMPTS}"
+                )
+
+                success = run_ansible(device_name)
+
+                if success:
+                    actions[device_name] = f"AUTO_HEAL_ATTEMPT_{attempt}"
+                else:
+                    actions[device_name] = f"AUTO_HEAL_FAILED_{attempt}"
+
+            else:
+                # Escalate only once after maximum attempts
+                if not incident["escalated"]:
+                    print(
+                        f"[ESCALATE] {device_name} "
+                        f"still has DRIFT after {MAX_HEAL_ATTEMPTS} attempts"
+                    )
+
+                    write_incident_report(
+                        device_name,
+                        incident["attempts"],
+                        "Device remains in DRIFT after maximum Auto-Heal attempts"
+                    )
+
+                    incident["escalated"] = True
+
+                actions[device_name] = "ESCALATE"
+
+        # Display monitoring results
         for result in sorted(results, key=lambda x: x["device"]):
             status = result["status"]
 
@@ -306,14 +448,16 @@ def main():
                 f"| actual: {result['actual']}"
             )
 
-        write_csv(results, cycle)
+        write_csv(results, cycle, actions)
 
         print(
             f"\nPolled {len(devices)} devices in {elapsed:.2f}s"
         )
 
-        time.sleep(POLL_INTERVAL)
-
+        time.sleep(max(0, POLL_INTERVAL - elapsed))
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[GUARDIAN] Monitoring stopped.")
